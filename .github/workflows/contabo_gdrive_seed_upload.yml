@@ -1,0 +1,87 @@
+name: Contabo GDrive seed + Excel upload
+
+# Ręcznie: wgrywa GDRIVE_OAUTH_* na Contabo, włącza Drive,
+# uploaduje /opt/.../Wyniki/pl_spedycja_kontakte.xlsx do folderu FAS.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seed-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Seed Contabo .env + upload Excel
+        env:
+          SSH_KEY: ${{ secrets.CONTABO_SSH_KEY }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          GDRIVE_OAUTH_CLIENT_ID: ${{ secrets.GDRIVE_OAUTH_CLIENT_ID }}
+          GDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET }}
+          GDRIVE_OAUTH_REFRESH_TOKEN: ${{ secrets.GDRIVE_OAUTH_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${SSH_KEY:-}" || { echo "::error::Brak CONTABO_SSH_KEY"; exit 1; }
+          test -n "${GDRIVE_FOLDER_ID:-}" || { echo "::error::Brak GDRIVE_FOLDER_ID"; exit 1; }
+          test -n "${GDRIVE_OAUTH_CLIENT_ID:-}" || { echo "::error::Brak GDRIVE_OAUTH_CLIENT_ID"; exit 1; }
+          test -n "${GDRIVE_OAUTH_CLIENT_SECRET:-}" || { echo "::error::Brak GDRIVE_OAUTH_CLIENT_SECRET"; exit 1; }
+          test -n "${GDRIVE_OAUTH_REFRESH_TOKEN:-}" || { echo "::error::Brak GDRIVE_OAUTH_REFRESH_TOKEN"; exit 1; }
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 109.199.122.178 >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          umask 077
+          {
+            echo "DISABLE_GOOGLE_DRIVE=0"
+            echo "GDRIVE_FOLDER_ID=${GDRIVE_FOLDER_ID}"
+            echo "GDRIVE_OAUTH_CLIENT_ID=${GDRIVE_OAUTH_CLIENT_ID}"
+            echo "GDRIVE_OAUTH_CLIENT_SECRET=${GDRIVE_OAUTH_CLIENT_SECRET}"
+            echo "GDRIVE_OAUTH_REFRESH_TOKEN=${GDRIVE_OAUTH_REFRESH_TOKEN}"
+          } > /tmp/gdrive_seed.env
+
+          cat > /tmp/gdrive_seed_merge.py <<'PY'
+          from pathlib import Path
+          root = Path("/opt/bots/Wyszukiwarka-partnerow")
+          envf = root / ".env"
+          seed = Path("/tmp/gdrive_seed.env")
+          updates = {}
+          for line in seed.read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line or line.startswith("#") or "=" not in line:
+                  continue
+              k, v = line.split("=", 1)
+              updates[k] = v
+          lines = envf.read_text(encoding="utf-8").splitlines() if envf.exists() else []
+          seen = set()
+          out = []
+          for line in lines:
+              if "=" in line and not line.lstrip().startswith("#"):
+                  k = line.split("=", 1)[0]
+                  if k in updates:
+                      out.append(f"{k}={updates[k]}")
+                      seen.add(k)
+                      continue
+              out.append(line)
+          for k, v in updates.items():
+              if k not in seen:
+                  out.append(f"{k}={v}")
+          envf.write_text("\n".join(out) + "\n", encoding="utf-8")
+          seed.unlink(missing_ok=True)
+          print("Seed OK")
+          print(f"DISABLE_GOOGLE_DRIVE={updates.get('DISABLE_GOOGLE_DRIVE')}")
+          print(f"GDRIVE_FOLDER_ID={updates.get('GDRIVE_FOLDER_ID')}")
+          for k in updates:
+              if k.startswith("GDRIVE_OAUTH_"):
+                  print(f"{k}=***")
+          PY
+
+          scp -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no \
+            /tmp/gdrive_seed.env /tmp/gdrive_seed_merge.py \
+            root@109.199.122.178:/tmp/
+          rm -f /tmp/gdrive_seed.env /tmp/gdrive_seed_merge.py
+
+          ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no root@109.199.122.178 \
+            "python3 /tmp/gdrive_seed_merge.py && rm -f /tmp/gdrive_seed_merge.py && cd /opt/bots/Wyszukiwarka-partnerow && ./schedule/contabo/run_excel_report.sh drive && echo '=== excel_report.log (tail) ===' && tail -n 50 logs/excel_report.log"
